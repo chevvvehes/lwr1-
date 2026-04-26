@@ -3,6 +3,8 @@
 namespace App\Command;
 
 use App\Repository\UserRepository;
+use Box\Spout\Common\Exception\IOException;
+use Box\Spout\Writer\Common\Creator\WriterEntityFactory;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
@@ -130,133 +132,32 @@ class ExportActiveUsersCommand extends Command
     private function writeXlsx(string $path, array $rows): bool
     {
         $header = ['ID', 'Email', 'Total Orders', 'Total', 'Avg', 'Category'];
-        $sheetData = [$header];
-        foreach ($rows as $row) {
-            $sheetData[] = [
-                (string) $row[0],
-                $row[1],
-                (string) $row[2],
-                $row[3],
-                $row[4],
-                $row[5],
-            ];
-        }
+        $writer = WriterEntityFactory::createXLSXWriter();
 
-        $zip = new \ZipArchive();
-        if ($zip->open($path, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) !== true) {
+        try {
+            $writer->openToFile($path);
+            $writer->addRow(WriterEntityFactory::createRowFromArray($header));
+
+            foreach ($rows as $row) {
+                $writer->addRow(WriterEntityFactory::createRowFromArray([
+                    (string) $row[0],
+                    $row[1],
+                    (string) $row[2],
+                    $row[3],
+                    $row[4],
+                    $row[5],
+                ]));
+            }
+
+            $writer->close();
+
+            return true;
+        } catch (IOException|\Throwable) {
+            if (method_exists($writer, 'close')) {
+                $writer->close();
+            }
+
             return false;
         }
-
-        $contentTypes = <<<'XML'
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-    <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-    <Default Extension="xml" ContentType="application/xml"/>
-    <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
-    <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
-    <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
-</Types>
-XML;
-
-        $rootRels = <<<'XML'
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-    <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
-</Relationships>
-XML;
-
-        $workbook = <<<'XML'
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-    <sheets>
-        <sheet name="ActiveUsers" sheetId="1" r:id="rId1"/>
-    </sheets>
-</workbook>
-XML;
-
-        $workbookRels = <<<'XML'
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-    <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-    <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-</Relationships>
-XML;
-
-        $styles = <<<'XML'
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-    <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
-    <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
-    <borders count="1"><border/></borders>
-    <cellStyleXfs count="1"><xf/></cellStyleXfs>
-    <cellXfs count="1"><xf/></cellXfs>
-</styleSheet>
-XML;
-
-        $sheetXml = $this->buildSheetXml($sheetData);
-
-        $ok = $zip->addFromString('[Content_Types].xml', $contentTypes)
-            && $zip->addFromString('_rels/.rels', $rootRels)
-            && $zip->addFromString('xl/workbook.xml', $workbook)
-            && $zip->addFromString('xl/_rels/workbook.xml.rels', $workbookRels)
-            && $zip->addFromString('xl/styles.xml', $styles)
-            && $zip->addFromString('xl/worksheets/sheet1.xml', $sheetXml);
-
-        $zip->close();
-
-        return $ok;
-    }
-
-    /**
-     * @param array<int, array<int, string>> $rows
-     */
-    private function buildSheetXml(array $rows): string
-    {
-        $lines = [];
-        foreach ($rows as $rowIndex => $row) {
-            $xmlCells = [];
-            foreach ($row as $columnIndex => $value) {
-                $cellRef = $this->toExcelColumnName($columnIndex + 1) . ($rowIndex + 1);
-                $xmlCells[] = sprintf(
-                    '<c r="%s" t="inlineStr"><is><t>%s</t></is></c>',
-                    $cellRef,
-                    htmlspecialchars($value, ENT_XML1 | ENT_QUOTES, 'UTF-8')
-                );
-            }
-            $lines[] = sprintf('<row r="%d">%s</row>', $rowIndex + 1, implode('', $xmlCells));
-        }
-
-        return <<<XML
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-           xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-    <sheetData>
-        {$this->joinLines($lines, 8)}
-    </sheetData>
-</worksheet>
-XML;
-    }
-
-    private function toExcelColumnName(int $index): string
-    {
-        $name = '';
-        while ($index > 0) {
-            $remainder = ($index - 1) % 26;
-            $name = chr(65 + $remainder) . $name;
-            $index = intdiv($index - 1, 26);
-        }
-
-        return $name;
-    }
-
-    /**
-     * @param array<int, string> $lines
-     */
-    private function joinLines(array $lines, int $indentSpaces): string
-    {
-        $indent = str_repeat(' ', $indentSpaces);
-
-        return implode(PHP_EOL . $indent, $lines);
     }
 }
